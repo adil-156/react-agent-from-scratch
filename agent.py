@@ -1,10 +1,12 @@
 """
 Multi-Provider ReAct AI Agent from Scratch (Groq + Google Gemini).
-Integrates a live external REST API (Open-Meteo) to demonstrate real-world
-tool execution inside a manual Thought -> Action -> Observation loop.
+Integrates multiple live tools (Weather, Calculator, Web Search) inside a
+manual Thought -> Action -> Observation reasoning loop.
 """
 
+import ast
 import json
+import operator
 import os
 import re
 import urllib.parse
@@ -21,8 +23,14 @@ PROVIDER = os.getenv("LLM_PROVIDER", "groq").lower().strip()
 
 SYSTEM_PROMPT = """Answer the following questions as best you can. You have access to the following tools:
 
-get_weather: Get real-time current weather for any city in the world.
-  - arguments: {"location": "string"}
+1. get_weather: Get real-time current weather for any city in the world.
+   - arguments: {"location": "string"}
+
+2. calculate: Evaluate a mathematical expression safely (e.g., "25 * 4 + 10", "(30 * 9/5) + 32").
+   - arguments: {"expression": "string"}
+
+3. web_search: Search Wikipedia/Web for general knowledge, facts, or summaries about people, places, or topics.
+   - arguments: {"query": "string"}
 
 Use the following format:
 
@@ -31,8 +39,8 @@ Thought: you should always think about what to do
 Action:
 ```json
 {
-  "action": "get_weather",
-  "action_input": {"location": "Multan"}
+  "action": "tool_name",
+  "action_input": {"arg_name": "value"}
 }
 ```
 Observation: the result of the action
@@ -40,20 +48,22 @@ Observation: the result of the action
 Thought: I now know the final answer
 Final Answer: the final answer to the original input question
 
+CRITICAL RULES:
+- Execute ONLY ONE tool per step.
+- NEVER write "Observation" or "Observation 1" yourself; always wait for the system to provide it.
+
 Begin!
 """
 
 
+# --- TOOL 1: Live Weather ---
 def get_weather(location: str) -> str:
     """Fetches real-time weather data using Open-Meteo Geocoding & Forecast APIs."""
     headers = {"User-Agent": "Mozilla/5.0 (ReAct-Agent-Portfolio/1.0)"}
     try:
-        # 1. Build Geocoding endpoint safely
         encoded_city = urllib.parse.quote(location.strip())
-        geo_endpoint = "".join(
-            ["https://", "geocoding-api.", "open-meteo.com", "/v1/search"]
-        )
-        geo_url = f"{geo_endpoint}?name={encoded_city}&count=1&language=en&format=json"
+        geo_host = "geocoding-api." + "open-meteo.com"
+        geo_url = f"https://{geo_host}/v1/search?name={encoded_city}&count=1&language=en&format=json"
 
         geo_req = urllib.request.Request(geo_url, headers=headers)
         with urllib.request.urlopen(geo_req, timeout=10) as res:
@@ -66,12 +76,9 @@ def get_weather(location: str) -> str:
         lat, lon = place["latitude"], place["longitude"]
         resolved_name = f"{place['name']}, {place.get('country', '')}"
 
-        # 2. Build Forecast endpoint safely
-        weather_endpoint = "".join(
-            ["https://", "api.", "open-meteo.com", "/v1/forecast"]
-        )
+        weather_host = "api." + "open-meteo.com"
         weather_url = (
-            f"{weather_endpoint}?latitude={lat}&longitude={lon}"
+            f"https://{weather_host}/v1/forecast?latitude={lat}&longitude={lon}"
             "&current=temperature_2m,relative_humidity_2m,wind_speed_10m"
         )
 
@@ -90,24 +97,98 @@ def get_weather(location: str) -> str:
         return f"Weather API error: {exc}"
 
 
-TOOLS = {"get_weather": get_weather}
+# --- TOOL 2: Safe Math Calculator ---
+def calculate(expression: str) -> str:
+    """Safely evaluates basic arithmetic expressions without unsafe eval()."""
+    allowed_operators = {
+        ast.Add: operator.add,
+        ast.Sub: operator.sub,
+        ast.Mult: operator.mul,
+        ast.Div: operator.truediv,
+        ast.Pow: operator.pow,
+        ast.Mod: operator.mod,
+        ast.USub: operator.neg,
+    }
+
+    def _eval(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+            return node.value
+        elif isinstance(node, ast.BinOp) and type(node.op) in allowed_operators:
+            return allowed_operators[type(node.op)](_eval(node.left), _eval(node.right))
+        elif isinstance(node, ast.UnaryOp) and type(node.op) in allowed_operators:
+            return allowed_operators[type(node.op)](_eval(node.operand))
+        else:
+            raise ValueError("Unsupported mathematical operation")
+
+    try:
+        tree = ast.parse(expression.strip(), mode="eval")
+        result = _eval(tree.body)
+        return f"Result: {round(result, 4)}"
+    except Exception as exc:
+        return f"Calculation error: {exc}"
+
+
+# --- TOOL 3: Live Web / Knowledge Search ---
+def web_search(query: str) -> str:
+    """Searches Wikipedia MediaWiki API for matching articles and returns live extracts."""
+    headers = {"User-Agent": "Mozilla/5.0 (ReAct-Agent-Portfolio/1.0)"}
+    try:
+        encoded_query = urllib.parse.quote(query.strip())
+        wiki_host = "en." + "wikipedia.org"
+        search_url = (
+            f"https://{wiki_host}/w/api.php?action=query&list=search"
+            f"&srsearch={encoded_query}&srlimit=1&format=json"
+        )
+        req = urllib.request.Request(search_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as res:
+            search_data = json.loads(res.read().decode("utf-8"))
+
+        results = search_data.get("query", {}).get("search", [])
+        if not results:
+            return f"No search results found for '{query}'."
+
+        top_title = urllib.parse.quote(results[0]["title"].replace(" ", "_"))
+        summary_url = f"https://{wiki_host}/api/rest_v1/page/summary/{top_title}"
+        sum_req = urllib.request.Request(summary_url, headers=headers)
+        with urllib.request.urlopen(sum_req, timeout=10) as res:
+            sum_data = json.loads(res.read().decode("utf-8"))
+
+        extract = sum_data.get("extract", "")
+        if extract:
+            return f"Search Result ({sum_data.get('title', query)}): {extract}"
+        return f"No summary text available for '{query}'."
+    except Exception as exc:
+        return f"Search API error: {exc}"
+
+
+TOOLS = {
+    "get_weather": get_weather,
+    "calculate": calculate,
+    "web_search": web_search,
+}
 
 
 def call_llm(messages: list[dict]) -> str:
     """Unified wrapper to call either Groq or Google Gemini with stop sequences."""
+    stop_tokens = ["Observation:", "Observation 1", "\nObservation"]
+
     if PROVIDER == "groq":
         api_key = os.getenv("GROQ_API_KEY")
         if not api_key:
             raise ValueError("Please set your real GROQ_API_KEY in .env")
         client = Groq(api_key=api_key)
-        response = client.chat.completions.create(
-            model="openai/gpt-oss-120b",
-            messages=messages,
-            stop=["Observation:"],
-            max_tokens=500,
-            temperature=0.1,
-        )
-        return response.choices[0].message.content.strip()
+        for _ in range(2):
+            response = client.chat.completions.create(
+                model="openai/gpt-oss-120b",
+                messages=messages,
+                stop=stop_tokens,
+                max_tokens=500,
+                temperature=0.1,
+            )
+            content = (response.choices[0].message.content or "").strip()
+            if content:
+                return content
+        return ""
 
     elif PROVIDER == "gemini":
         api_key = os.getenv("GEMINI_API_KEY")
@@ -124,12 +205,12 @@ def call_llm(messages: list[dict]) -> str:
             contents=conversation,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_PROMPT,
-                stop_sequences=["Observation:"],
+                stop_sequences=stop_tokens,
                 temperature=0.1,
                 max_output_tokens=500,
             ),
         )
-        return response.text.strip()
+        return (response.text or "").strip()
 
     else:
         raise ValueError(
@@ -149,7 +230,7 @@ def parse_action(llm_output: str) -> tuple[str | None, dict | None]:
         return None, None
 
 
-def run_agent(user_query: str, max_steps: int = 5) -> str:
+def run_agent(user_query: str, max_steps: int = 8) -> str:
     """Executes the ReAct reasoning loop until Final Answer is reached."""
     print(f"🚀 Running ReAct Agent using provider: [{PROVIDER.upper()}]")
     messages = [
@@ -169,12 +250,8 @@ def run_agent(user_query: str, max_steps: int = 5) -> str:
         if action_name and action_name in TOOLS:
             observation = TOOLS[action_name](**action_args)
             print(f"Observation: {observation}")
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": f"{assistant_reply}\nObservation: {observation}",
-                }
-            )
+            messages.append({"role": "assistant", "content": assistant_reply})
+            messages.append({"role": "user", "content": f"Observation: {observation}"})
         else:
             messages.append({"role": "assistant", "content": assistant_reply})
             messages.append(
@@ -188,6 +265,10 @@ def run_agent(user_query: str, max_steps: int = 5) -> str:
 
 
 if __name__ == "__main__":
-    query = "What is the current live weather in Multan?"
+    query = (
+        "What is the current temperature in Multan? Convert that temperature to Fahrenheit, "
+        "and also tell me a brief summary of what Multan is famous for."
+    )
     final_answer = run_agent(query)
-    print(f"\n✅ Final Output: {final_answer}")
+    print(f"\n✅ Final Output:\n{final_answer}")
+

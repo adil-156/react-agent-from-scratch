@@ -1,7 +1,7 @@
 """
 Multi-Provider ReAct AI Agent from Scratch (Groq + Google Gemini).
 Integrates multiple live tools (Weather, Calculator, Web Search) inside a
-manual Thought -> Action -> Observation reasoning loop.
+manual Thought -> Action -> Observation reasoning loop with anti-hallucination guardrails.
 """
 
 import ast
@@ -16,33 +16,34 @@ from groq import Groq
 from google import genai
 from google.genai import types
 
-# Load environment variables from .env
 load_dotenv()
 
 PROVIDER = os.getenv("LLM_PROVIDER", "groq").lower().strip()
 
-SYSTEM_PROMPT = """Answer the following questions as best you can. You have access to the following tools:
+FENCE = "`" * 3
+
+SYSTEM_PROMPT = f"""Answer the following questions as best you can. You have access to the following tools:
 
 1. get_weather: Get real-time current weather for any city in the world.
-   - arguments: {"location": "string"}
+   - arguments: {{"location": "string"}}
 
 2. calculate: Evaluate a mathematical expression safely (e.g., "25 * 4 + 10", "(30 * 9/5) + 32").
-   - arguments: {"expression": "string"}
+   - arguments: {{"expression": "string"}}
 
 3. web_search: Search Wikipedia/Web for general knowledge, facts, or summaries about people, places, or topics.
-   - arguments: {"query": "string"}
+   - arguments: {{"query": "string"}}
 
 Use the following format:
 
 Question: the input question you must answer
 Thought: you should always think about what to do
 Action:
-```json
-{
+{FENCE}json
+{{
   "action": "tool_name",
-  "action_input": {"arg_name": "value"}
-}
-```
+  "action_input": {{"arg_name": "value"}}
+}}
+{FENCE}
 Observation: the result of the action
 ... (this Thought/Action/Observation can repeat N times)
 Thought: I now know the final answer
@@ -50,13 +51,13 @@ Final Answer: the final answer to the original input question
 
 CRITICAL RULES:
 - Execute ONLY ONE tool per step.
+- NEVER guess real-time data; ALWAYS call the appropriate tool first.
 - NEVER write "Observation" or "Observation 1" yourself; always wait for the system to provide it.
 
 Begin!
 """
 
 
-# --- TOOL 1: Live Weather ---
 def get_weather(location: str) -> str:
     """Fetches real-time weather data using Open-Meteo Geocoding & Forecast APIs."""
     headers = {"User-Agent": "Mozilla/5.0 (ReAct-Agent-Portfolio/1.0)"}
@@ -97,7 +98,6 @@ def get_weather(location: str) -> str:
         return f"Weather API error: {exc}"
 
 
-# --- TOOL 2: Safe Math Calculator ---
 def calculate(expression: str) -> str:
     """Safely evaluates basic arithmetic expressions without unsafe eval()."""
     allowed_operators = {
@@ -128,7 +128,6 @@ def calculate(expression: str) -> str:
         return f"Calculation error: {exc}"
 
 
-# --- TOOL 3: Live Web / Knowledge Search ---
 def web_search(query: str) -> str:
     """Searches Wikipedia MediaWiki API for matching articles and returns live extracts."""
     headers = {"User-Agent": "Mozilla/5.0 (ReAct-Agent-Portfolio/1.0)"}
@@ -181,8 +180,9 @@ def call_llm(messages: list[dict]) -> str:
             response = client.chat.completions.create(
                 model="openai/gpt-oss-120b",
                 messages=messages,
+                tool_choice="none",
                 stop=stop_tokens,
-                max_tokens=500,
+                max_tokens=800,
                 temperature=0.1,
             )
             content = (response.choices[0].message.content or "").strip()
@@ -207,7 +207,7 @@ def call_llm(messages: list[dict]) -> str:
                 system_instruction=SYSTEM_PROMPT,
                 stop_sequences=stop_tokens,
                 temperature=0.1,
-                max_output_tokens=500,
+                max_output_tokens=800,
             ),
         )
         return (response.text or "").strip()
@@ -220,7 +220,8 @@ def call_llm(messages: list[dict]) -> str:
 
 def parse_action(llm_output: str) -> tuple[str | None, dict | None]:
     """Extracts the JSON action block from the LLM's response."""
-    match = re.search(r"```json\s*(\{.*?\})\s*```", llm_output, re.DOTALL)
+    pattern = rf"{FENCE}json\s*(\{{.*?\}})\s*{FENCE}"
+    match = re.search(pattern, llm_output, re.DOTALL)
     if not match:
         return None, None
     try:
@@ -237,6 +238,7 @@ def run_agent(user_query: str, max_steps: int = 8) -> str:
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": f"Question: {user_query}"},
     ]
+    tools_used = 0
 
     for step in range(1, max_steps + 1):
         print(f"\n--- Step {step} ---")
@@ -244,10 +246,20 @@ def run_agent(user_query: str, max_steps: int = 8) -> str:
         print(assistant_reply)
 
         if "Final Answer:" in assistant_reply:
+            if tools_used == 0:
+                messages.append({"role": "assistant", "content": assistant_reply})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Observation: Error! You have NOT called any tool yet. Do NOT guess live data. Use get_weather, calculate, or web_search first.",
+                    }
+                )
+                continue
             return assistant_reply.split("Final Answer:")[-1].strip()
 
         action_name, action_args = parse_action(assistant_reply)
         if action_name and action_name in TOOLS:
+            tools_used += 1
             observation = TOOLS[action_name](**action_args)
             print(f"Observation: {observation}")
             messages.append({"role": "assistant", "content": assistant_reply})
@@ -271,4 +283,3 @@ if __name__ == "__main__":
     )
     final_answer = run_agent(query)
     print(f"\n✅ Final Output:\n{final_answer}")
-
